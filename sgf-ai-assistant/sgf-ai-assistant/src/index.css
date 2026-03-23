@@ -1,0 +1,71 @@
+/* GlobalGAD AI Assistant - Styles */
+@import 'primeicons/primeicons.css';
+
+:root {
+  /* Colores GlobalGAD - matching el Panel de Módulos */
+  --gad-blue: #4f8ef7;
+  --gad-blue-light: #dce9fd;
+  --gad-blue-dark: #1a3a6e;
+  --gad-teal: #3ecfb2;
+  --gad-teal-light: #d0f5ef;
+  --gad-purple: #7c5cbf;
+  --gad-purple-light: #ede8f8;
+
+  /* Fondo oscuro para el chat */
+  --bg: #0d0f14;
+  --surface: #13161e;
+  --surface2: #1a1e2a;
+  --border: #252836;
+
+  /* Texto */
+  --text: #e8eaf0;
+  --text-muted: #6b7280;
+  --text-dim: #9ca3af;
+
+  /* Burbujas */
+  --bubble-user: #1e2d4a;
+  --bubble-ai: #161a24;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: 'Sora', sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  height: 100vh;
+  overflow: hidden;
+}
+
+#root {
+  height: 100vh;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+/* Animaciones */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(16px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.4; }
+}
+
+@keyframes typing {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30%           { transform: translateY(-5px); opacity: 1; }
+}
+
+.animate-fadeUp {
+  animation: fadeUp 0.4s ease both;
+}
