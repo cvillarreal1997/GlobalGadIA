@@ -21,6 +21,7 @@ export interface ChatResponse {
   success: boolean;
   message: string;
   data: string;
+  geometry?: string;
   tieneDescarga?: boolean;
   downloadUrl?: string;
   totalRegistros?: number;

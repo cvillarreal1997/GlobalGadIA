@@ -2,6 +2,11 @@ import React, { useState, useRef, useEffect } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { chatService, ChatMessage } from '../services/chatService';
 
+interface ChatPanelProps {
+  onGeometryFound?: (geo: any) => void;
+  onPredioFound?:   (geo: any, info: string) => void;
+}
+
 const MODULOS = [
   { nombre: 'Catastro',     color: '#ff8800', activo: true,  icon: '🏠' },
   { nombre: 'Valoración',   color: '#e67700', activo: false, icon: '💰' },
@@ -12,10 +17,10 @@ const MODULOS = [
 ];
 
 const SUGGESTIONS = [
+  { label: '🏛️ Municipio',   text: 'predios del municipio' },
   { label: '👤 Propietario', text: 'Busca al propietario con cédula 1001234567' },
   { label: '🔍 Predio',      text: 'Busca el predio con clave 0501-001-000-001' },
   { label: '🛣️ Calles',      text: 'Muéstrame todas las calles registradas' },
-  { label: '🏘️ Barrios',     text: 'Muéstrame todos los barrios registrados' },
 ];
 
 // ── Typing dots ──────────────────────────────────────────────────────
@@ -63,7 +68,23 @@ const Bubble: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
         whiteSpace: 'pre-wrap', wordBreak: 'break-word',
         boxShadow: '0 1px 4px rgba(0,0,0,0.06)',
       }}>
-        <div>{msg.content}</div>
+        <div>{msg.content.replace(/\[MAP_DATA:.*?\]/s, '').trim()}</div>
+        {msg.tieneDescarga && msg.downloadUrl && (
+          <a
+            href={msg.downloadUrl}
+            download
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: 6,
+              marginTop: 10, padding: '7px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600,
+              background: 'linear-gradient(135deg,#16a34a,#15803d)',
+              color: '#fff', textDecoration: 'none',
+              boxShadow: '0 2px 8px rgba(22,163,74,0.35)',
+              border: '1px solid rgba(255,255,255,0.15)',
+            }}
+          >
+            📥 Exportar Excel{msg.totalRegistros ? ` (${msg.totalRegistros} predios)` : ''}
+          </a>
+        )}
         <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 5, textAlign: 'right' }}>
           {msg.timestamp.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' })}
         </div>
@@ -82,11 +103,12 @@ const Bubble: React.FC<{ msg: ChatMessage }> = ({ msg }) => {
 };
 
 // ── Main ─────────────────────────────────────────────────────────────
-const ChatPanel: React.FC = () => {
+const ChatPanel: React.FC<ChatPanelProps> = ({ onGeometryFound, onPredioFound }) => {
   const [messages, setMessages]   = useState<ChatMessage[]>([]);
   const [input, setInput]         = useState('');
   const [loading, setLoading]     = useState(false);
   const [serviceOk, setServiceOk] = useState<boolean | null>(null);
+  const [isMinimized, setIsMinimized] = useState(false);
   const [sessionId]               = useState(() => uuidv4());
   const endRef                    = useRef<HTMLDivElement>(null);
   const taRef                     = useRef<HTMLTextAreaElement>(null);
@@ -106,21 +128,100 @@ const ChatPanel: React.FC = () => {
     setMessages(prev => [...prev, userMsg]);
     setInput('');
     if (taRef.current) taRef.current.style.height = 'auto';
+
+    // Permite probar el mapa localmente sin gastar tokens de Claude
+    if (msg.toUpperCase() === 'MOCK_TEST') {
+      const aiMsg: ChatMessage = {
+        id: uuidv4(), role: 'ai',
+        content: 'Activando modo de prueba de mapa... Debería aparecer un predio naranja en Tena.',
+        timestamp: new Date(),
+      };
+      setMessages(prev => [...prev, aiMsg]);
+      onGeometryFound?.('MOCK_TEST_' + Date.now());
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
 
     try {
       const response = await chatService.sendMessage(msg, historialActual, sessionId);
+
+      // DEBUG: ver qué devuelve el backend
+      console.log('[ChatPanel] response completa:', {
+        success: response.success,
+        geometry: response.geometry != null ? response.geometry.substring(0, 200) : 'NULL/UNDEFINED',
+        data: response.data?.substring(0, 100),
+      });
+
+      // Extraer y enviar geometría al mapa
+      let geoEncontrada = false;
+      if (response.success && response.geometry) {
+        try {
+          const parsed = JSON.parse(response.geometry);
+
+          // Caso 1: GeoJSON directo (tiene "type" con coordinates/features)
+          let geo: any = null;
+          if (parsed.type && (parsed.coordinates || parsed.features || parsed.geometries)) {
+            geo = parsed;
+          }
+          // Caso 2: PredioRsDTO directo con geometriaGeoJson
+          else if (parsed.geometriaGeoJson && parsed.geometriaGeoJson !== 'null') {
+            geo = typeof parsed.geometriaGeoJson === 'string'
+              ? JSON.parse(parsed.geometriaGeoJson)
+              : parsed.geometriaGeoJson;
+          }
+          // Caso 3: Respuesta con wrapper {success, data: {geometriaGeoJson}}
+          else if (parsed.data?.geometriaGeoJson && parsed.data.geometriaGeoJson !== 'null') {
+            geo = typeof parsed.data.geometriaGeoJson === 'string'
+              ? JSON.parse(parsed.data.geometriaGeoJson)
+              : parsed.data.geometriaGeoJson;
+          }
+
+          if (geo) {
+            console.log('[ChatPanel] Geometría enviada al mapa, tipo:', geo.type);
+            onGeometryFound?.(geo);
+            onPredioFound?.(geo, response.data || '');
+            geoEncontrada = true;
+          } else {
+            console.warn('[ChatPanel] geometry recibida pero geometriaGeoJson es null — sin polígono en DB');
+          }
+        } catch (e) {
+          console.error('[ChatPanel] Error parseando response.geometry:', e);
+        }
+      }
+      // Fallback legacy [MAP_DATA: ...]
+      else if (response.success && response.data) {
+        const mapDataMatch = response.data.match(/\[MAP_DATA:\s*(\{.*?\})\s*\]/s);
+        if (mapDataMatch) {
+          try {
+            const geoData = JSON.parse(mapDataMatch[1]);
+            onGeometryFound?.(geoData.geometriaGeoJson || geoData);
+            geoEncontrada = true;
+          } catch (e) {
+            console.error('[ChatPanel] Error parseando MAP_DATA:', e);
+          }
+        }
+      }
+
+      const contenido = (response.data || response.message)
+        + (geoEncontrada ? '\n\n📍 Predio marcado en el mapa.' : '');
+
       const aiMsg: ChatMessage = {
         id: uuidv4(), role: 'ai',
-        content: response.data || response.message,
+        content: contenido,
         timestamp: new Date(),
         isError: !response.success,
+        tieneDescarga: response.tieneDescarga ?? false,
+        downloadUrl:   response.downloadUrl,
+        totalRegistros: response.totalRegistros,
+        tipoDescarga:  response.tipoDescarga,
       };
       setMessages(prev => [...prev, aiMsg]);
     } catch {
       setMessages(prev => [...prev, {
         id: uuidv4(), role: 'ai',
-        content: 'No se pudo conectar con el asistente. Verifica que el servidor esté activo en el puerto 8090.',
+        content: 'No se pudo conectar con el asistente. Verifica que el servidor esté activo en el puerto 8092.',
         timestamp: new Date(), isError: true,
       }]);
     } finally {
@@ -176,134 +277,69 @@ const ChatPanel: React.FC = () => {
       `}</style>
 
       <div style={{
-        display: 'flex', height: '100vh',
-        background: '#f9fafb',
-        fontFamily: "'Segoe UI', system-ui, sans-serif",
+        display: 'flex', 
+        height: isMinimized ? 'auto' : '100%',
+        width: '100%',
+        background: '#ffffff',
+        fontFamily: "'Inter', sans-serif",
         color: '#1f2937',
+        flexDirection: 'column',
+        borderRadius: 20,
+        boxShadow: '0 12px 40px rgba(0,0,0,0.15)',
+        border: '1px solid rgba(255,136,0,0.1)',
+        overflow: 'hidden',
+        transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
       }}>
-
-        {/* ── SIDEBAR ─────────────────────────────────────────── */}
-        <div style={{
-          width: 255, minWidth: 255,
-          background: '#ffffff',
-          borderRight: '1px solid #e5e7eb',
-          display: 'flex', flexDirection: 'column',
-          boxShadow: '2px 0 8px rgba(0,0,0,0.04)',
-        }}>
-          <div style={{ padding: '16px 16px 12px', borderBottom: '1px solid #f3f4f6' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+        {/* HEADER / DRAG AREA (Internal) */}
+        <div style={{ 
+          padding: '12px 20px', 
+          background: 'linear-gradient(90deg, #fff, #fff7ed)',
+          borderBottom: '1px solid #f3f4f6',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          cursor: 'pointer'
+        }} onClick={() => setIsMinimized(!isMinimized)}>
+           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <div style={{
-                width: 38, height: 38,
+                width: 32, height: 32,
                 background: 'linear-gradient(180deg, #ff9d42 0%, #ff8800 100%)',
-                borderRadius: 10,
+                borderRadius: 8,
                 display: 'flex', alignItems: 'center', justifyContent: 'center',
-                fontSize: 18,
-                boxShadow: '0 4px 12px rgba(255,136,0,0.3)',
-                border: '1px solid #e67700',
-              }}>🏛️</div>
+                fontSize: 16,
+                boxShadow: '0 4px 10px rgba(255,136,0,0.2)',
+              }}>🤖</div>
               <div>
-                <div style={{ fontSize: 15, fontWeight: 700, color: '#1f2937' }}>
-                  Global<span style={{ color: '#ff8800' }}>GAD</span>
+                <div style={{ fontSize: 14, fontWeight: 700, color: '#1f2937' }}>
+                  Smart<span style={{ color: '#ff8800' }}>GAD</span> <span style={{ color: '#9ca3af', fontWeight: 400 }}>Assistant</span>
                 </div>
-                <div style={{ fontSize: 10, color: '#9ca3af', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
-                  Asistente IA
+                <div style={{ fontSize: 9, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: 0.5 }}>
+                  Catastro Inteligente · IA
                 </div>
               </div>
-            </div>
-
-            <button
-              className="new-chat-btn"
-              onClick={() => setMessages([])}
-              style={{
-                width: '100%', padding: '7px 12px',
-                background: '#ffffff',
-                border: '1px solid #e5e7eb',
-                borderRadius: 8, color: '#6b7280',
-                fontFamily: 'inherit', fontSize: 13,
-                cursor: 'pointer',
-                display: 'flex', alignItems: 'center', gap: 8,
-                transition: 'all 0.2s',
-              }}
-            >
-              ✏️ Nueva conversación
-            </button>
-          </div>
-
-          <div style={{ padding: '10px 12px 4px', fontSize: 10, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 1, color: '#9ca3af' }}>
-            Módulos
-          </div>
-          <div className="chat-scrollbar" style={{ flex: 1, overflowY: 'auto', padding: '4px 8px' }}>
-            {MODULOS.map(m => (
-              <div key={m.nombre} style={{
-                display: 'flex', alignItems: 'center', gap: 10,
-                padding: '8px 10px', borderRadius: 8, marginBottom: 2,
-                background: m.activo ? '#fff7ed' : 'transparent',
-                border: m.activo ? '1px solid rgba(255,136,0,0.25)' : '1px solid transparent',
-                cursor: m.activo ? 'default' : 'not-allowed',
-              }}>
-                <span style={{ fontSize: 14 }}>{m.icon}</span>
-                <span style={{
-                  fontSize: 13,
-                  color: m.activo ? '#ff8800' : '#9ca3af',
-                  fontWeight: m.activo ? 600 : 400,
-                  flex: 1,
-                }}>{m.nombre}</span>
-                <span style={{
-                  fontSize: 10, padding: '2px 7px', borderRadius: 20, fontWeight: 600,
-                  background: m.activo ? 'rgba(255,136,0,0.1)' : 'rgba(156,163,175,0.1)',
-                  color: m.activo ? '#e67700' : '#9ca3af',
-                  border: m.activo ? '1px solid rgba(255,136,0,0.2)' : '1px solid transparent',
-                }}>
-                  {m.activo ? 'Activo' : 'Pronto'}
-                </span>
-              </div>
-            ))}
-          </div>
-
-          <div style={{
-            padding: '12px 14px',
-            borderTop: '1px solid #f3f4f6',
-            display: 'flex', alignItems: 'center', gap: 8,
-          }}>
-            <div style={{
-              width: 7, height: 7, borderRadius: '50%',
-              background: serviceOk === false ? '#ef4444' : '#22c55e',
-              animation: serviceOk !== false ? 'pulse 2s infinite' : 'none',
-            }} />
-            <span style={{ fontSize: 11, color: '#9ca3af' }}>
-              {serviceOk === null ? 'Conectando...' : serviceOk ? 'Claude Haiku · activo' : 'Servicio desconectado'}
-            </span>
-          </div>
+           </div>
+           <button style={{ 
+             background: 'transparent', border: 'none', cursor: 'pointer', fontSize: 18, color: '#ff8800' 
+           }}>
+             {isMinimized ? '＋' : '─'}
+           </button>
         </div>
 
-        {/* ── MAIN ────────────────────────────────────────────── */}
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-
-          <div style={{
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            padding: '12px 24px',
-            borderBottom: '1px solid #e5e7eb',
-            background: '#ffffff',
-            boxShadow: '0 1px 4px rgba(0,0,0,0.04)',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#6b7280' }}>
-              <span style={{ color: '#ff8800' }}>🏠</span>
-              <span>Catastro</span>
-              <span style={{ color: '#d1d5db' }}>›</span>
-              <span style={{ color: '#1f2937', fontWeight: 500 }}>Asistente IA</span>
+        {!isMinimized && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            {/* ── MODULES CHIPS (Replacing Sidebar) ────────────────── */}
+            <div style={{ 
+              display: 'flex', gap: 6, padding: '10px 16px', overflowX: 'auto', 
+              borderBottom: '1px solid #f3f4f6', background: '#fff'
+            }} className="chat-scrollbar">
+               {MODULOS.filter(m => m.activo).map(m => (
+                 <div key={m.nombre} style={{
+                   fontSize: 11, padding: '4px 10px', borderRadius: 16,
+                   background: '#fff7ed', border: '1px solid rgba(255,136,0,0.2)',
+                   color: '#ff8800', fontWeight: 600, whiteSpace: 'nowrap'
+                 }}>{m.icon} {m.nombre}</div>
+               ))}
             </div>
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 7,
-              padding: '5px 12px',
-              background: '#fff7ed',
-              border: '1px solid rgba(255,136,0,0.25)',
-              borderRadius: 20,
-              fontSize: 12, color: '#e67700', fontWeight: 500,
-            }}>
-              <div style={{ width: 6, height: 6, borderRadius: '50%', background: '#ff8800' }} />
-              Claude Haiku · API
-            </div>
-          </div>
 
           <div className="chat-scrollbar" style={{ flex: 1, overflowY: 'auto', padding: '24px 24px 0' }}>
             {!chatStarted && (
@@ -322,11 +358,11 @@ const ChatPanel: React.FC = () => {
                   border: '1px solid #e67700',
                 }}>🤖</div>
                 <h1 style={{ fontSize: 24, fontWeight: 700, letterSpacing: '-0.5px', marginBottom: 8, color: '#1f2937' }}>
-                  Bienvenido a <span style={{ color: '#ff8800' }}>GlobalGAD</span>
+                  Bienvenido a <span style={{ color: '#ff8800' }}>Smart</span>GAD
                 </h1>
                 <p style={{ fontSize: 13.5, color: '#6b7280', lineHeight: 1.7, marginBottom: 28 }}>
-                  Tu asistente inteligente para el Sistema Integral Municipal.<br />
-                  Puedo buscar predios, propietarios, calles y más.
+                  Plataforma inteligente para el Sistema Catastral Municipal.<br />
+                  Busca predios, propietarios, calles y ubícalos en el mapa.
                 </p>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, maxWidth: 500, margin: '0 auto' }}>
                   {SUGGESTIONS.map((s, i) => (
@@ -364,12 +400,12 @@ const ChatPanel: React.FC = () => {
           </div>
 
           {/* ── INPUT AREA ─────────────────────────────────────── */}
-          <div style={{ padding: '14px 24px 18px', borderTop: '1px solid #e5e7eb', background: '#ffffff' }}>
+          <div style={{ padding: '12px 18px 14px', borderTop: '1px solid #f3f4f6', background: '#ffffff' }}>
             <div style={{
-              display: 'flex', alignItems: 'flex-end', gap: 10,
-              background: '#fafafa', border: '2px solid #e5e7eb',
-              borderRadius: 14, padding: '10px 12px',
-              maxWidth: 780, margin: '0 auto', transition: 'border-color 0.2s',
+              display: 'flex', alignItems: 'flex-end', gap: 8,
+              background: '#f9fafb', border: '1px solid #e5e7eb',
+              borderRadius: 14, padding: '8px 12px',
+              transition: 'border-color 0.2s',
             }}
               onFocusCapture={e => (e.currentTarget as HTMLElement).style.borderColor = '#ff8800'}
               onBlurCapture={e => (e.currentTarget as HTMLElement).style.borderColor = '#e5e7eb'}
@@ -378,33 +414,45 @@ const ChatPanel: React.FC = () => {
                 ref={taRef} value={input}
                 onChange={e => { setInput(e.target.value); autoResize(e.target); }}
                 onKeyDown={handleKey}
-                placeholder="Escribe aquí... ej: busca al propietario con cédula 1001234567"
+                placeholder="Escribe aquí..."
                 rows={1}
                 style={{
                   flex: 1, background: 'transparent', border: 'none', outline: 'none',
-                  color: '#1f2937', fontFamily: 'inherit', fontSize: 14,
-                  resize: 'none', maxHeight: 120, minHeight: 22, lineHeight: 1.5,
+                  color: '#1f2937', fontFamily: 'inherit', fontSize: 13.5,
+                  resize: 'none', maxHeight: 100, minHeight: 20, lineHeight: 1.5,
                 }}
               />
               <button className="send-btn" onClick={() => send()} disabled={loading || !input.trim()} style={{
-                width: 36, height: 36,
+                width: 34, height: 34,
                 background: loading || !input.trim() ? '#f3f4f6' : 'linear-gradient(180deg, #ff9d42 0%, #ff8800 100%)',
                 border: loading || !input.trim() ? '1px solid #e5e7eb' : '1px solid #e67700',
                 borderRadius: 8, cursor: loading || !input.trim() ? 'not-allowed' : 'pointer',
                 display: 'flex', alignItems: 'center', justifyContent: 'center',
                 flexShrink: 0, transition: 'all 0.2s',
-                boxShadow: loading || !input.trim() ? 'none' : '0 4px 12px rgba(255,136,0,0.3)',
+                boxShadow: loading || !input.trim() ? 'none' : '0 4px 10px rgba(255,136,0,0.2)',
               }}>
-                <svg viewBox="0 0 24 24" width={16} height={16} fill={loading || !input.trim() ? '#9ca3af' : 'white'}>
+                <svg viewBox="0 0 24 24" width={14} height={14} fill={loading || !input.trim() ? '#9ca3af' : 'white'}>
                   <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
                 </svg>
               </button>
             </div>
-            <div style={{ textAlign: 'center', fontSize: 11, color: '#9ca3af', marginTop: 8 }}>
-              GlobalGAD IA · Módulo Catastro activo · Datos en tiempo real
+          </div>
+
+            {/* ── STATUS FOOTER ─────────────────────────────────── */}
+            <div style={{
+              padding: '6px 16px', borderTop: '1px solid #f3f4f6',
+              display: 'flex', alignItems: 'center', gap: 6, background: '#fafafa'
+            }}>
+               <div style={{
+                 width: 6, height: 6, borderRadius: '50%',
+                 background: serviceOk === false ? '#ef4444' : '#22c55e',
+               }} />
+               <span style={{ fontSize: 9, color: '#9ca3af' }}>
+                 {serviceOk ? 'Claude Haiku · Activo' : 'Desconectado'}
+               </span>
             </div>
           </div>
-        </div>
+        )}
       </div>
     </>
   );

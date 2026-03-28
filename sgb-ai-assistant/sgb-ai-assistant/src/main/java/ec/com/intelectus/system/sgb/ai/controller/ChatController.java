@@ -6,6 +6,8 @@ import ec.com.intelectus.system.sgb.ai.service.ChatService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -31,5 +33,15 @@ public class ChatController {
                 .message("GAD Assistant funcionando correctamente")
                 .data("Ollama + llama3.1 conectado")
                 .build());
+    }
+
+    @GetMapping("/exportar/municipio")
+    public ResponseEntity<byte[]> exportarMunicipio(@RequestParam String ruc) {
+        log.info("GET /ai/exportar/municipio - ruc: {}", ruc);
+        byte[] csv = chatService.exportarPrediosMunicipioCsv(ruc);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_TYPE, "text/csv; charset=UTF-8")
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"predios_municipio.csv\"")
+                .body(csv);
     }
 }

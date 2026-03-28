@@ -2,7 +2,9 @@ package ec.com.intelectus.system.sgb.ai.service;
 
 import ec.com.intelectus.system.sgb.ai.dto.ChatRequestDTO;
 import ec.com.intelectus.system.sgb.ai.dto.ChatResponseDTO;
+import ec.com.intelectus.system.sgb.ai.tools.catastro.PredioInfoTools;
 import ec.com.intelectus.system.sgb.ai.tools.catastro.certificados.BusquedaPrediosTools;
+import ec.com.intelectus.system.sgb.ai.tools.catastro.certificados.GeometriaTools;
 import ec.com.intelectus.system.sgb.ai.tools.catastro.configuraciones.BarriosCallesTools;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
@@ -12,22 +14,36 @@ import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ChatService {
 
-    private final AnthropicChatModel anthropicChatModel; // ← CAMBIO
+    private final AnthropicChatModel anthropicChatModel;
     private final BusquedaPrediosTools busquedaPrediosTools;
     private final BarriosCallesTools barriosCallesTools;
+    private final GeometriaTools geometriaTools;
+    private final PredioInfoTools predioInfoTools;
+
+    /** Poner en false para probar el mapa sin gastar tokens de Claude */
+    @Value("${globalgad.ai.claude-enabled:true}")
+    private boolean claudeEnabled;
 
     private ChatClient chatClient;
+
+    // Detecta claves catastrales en el mensaje: formato XXXX-XXX-XXX-XXX o solo dígitos (15-17)
+    private static final Pattern PATTERN_CLAVE = Pattern.compile(
+            "\\b(\\d{4}[- ]?\\d{3}[- ]?\\d{3}[- ]?\\d{3}|\\d{15,17})\\b"
+    );
 
     private static final Set<String> SALUDOS = Set.of(
             "hola", "hi", "hey", "buenos días", "buenas tardes", "buenas noches",
@@ -68,6 +84,7 @@ public class ChatService {
             - Dirección, calle o sector → autocompletarPredio(q)
             - Código de parroquia → listarBarriosPorParroquia(codigoParroquia)
             - Código de cantón → listarParroquiasPorCanton(codigoCanton)
+            - Si el usuario da una clave catastral específica (ej: 0501-001-000-001) DEBES usar `obtenerDetallePredio(clave)` para ubicarla en el mapa.
 
             ## REGLA 3: FLUJO PROPIETARIO → PREDIOS
             Paso 1: buscarPropietario → muestra resultados con ID y nombre
@@ -92,6 +109,7 @@ public class ChatService {
             listarCallesDelBarrio(barrioId) — calles de un barrio
             listarParroquiasPorCanton(codigoCanton) — parroquias de un cantón
             listarPrediosPorCalleBarrio(calleBarrioId) — predios por calle y barrio
+            obtenerDetallePredio(clave) — obtiene geometría (GeoJSON) para ubicar en el mapa.
 
             ## LO QUE NO PUEDES HACER
             - Listar TODOS los predios sin filtro
@@ -101,6 +119,11 @@ public class ChatService {
             ## PRESENTACIÓN DE RESULTADOS
             Presenta los datos ordenados y legibles.
             Al final de cada respuesta sugiere la siguiente acción posible.
+
+            ## REGLA ESPECIAL: GEOMETRÍA DEL MAPA
+            Si usas el tool `obtenerDetallePredio`, el sistema capturará automáticamente la ubicación para el mapa. 
+            NUNCA muestres las coordenadas crudas, el GeoJSON, ni bloques extensos de números en el chat.
+            Limítate a confirmar que has ubicado el predio y ofrece información útil de forma amigable.
             
             ## RESTRICCIÓN ABSOLUTA — MUY IMPORTANTE
             Eres un asistente EXCLUSIVAMENTE del Sistema Catastral GlobalGAD.
@@ -120,8 +143,12 @@ public class ChatService {
 
     @PostConstruct
     private void init() {
-        this.chatClient = ChatClient.builder(anthropicChatModel).build(); // ← CAMBIO
-        log.info("[ChatService] ChatClient inicializado con Claude Haiku");
+        if (claudeEnabled) {
+            this.chatClient = ChatClient.builder(anthropicChatModel).build();
+            log.info("[ChatService] ChatClient inicializado con Claude Haiku");
+        } else {
+            log.info("[ChatService] Claude DESHABILITADO (globalgad.ai.claude-enabled=false) — modo regla-directa activo");
+        }
     }
 
     public ChatResponseDTO chat(String userMessage, List<ChatRequestDTO.MessageDTO> historial) {
@@ -137,6 +164,11 @@ public class ChatService {
                     .build();
         }
 
+        // Modo sin Claude: reglas directas + herramientas (para probar mapa sin gastar tokens)
+        if (!claudeEnabled) {
+            return procesarSinClaude(userMessage);
+        }
+
         try {
             List<Message> messages = buildHistorial(historial);
 
@@ -145,9 +177,29 @@ public class ChatService {
                     .system(SYSTEM_PROMPT)
                     .messages(messages)
                     .user(userMessage)
-                    .tools(busquedaPrediosTools, barriosCallesTools)
+                    .tools(busquedaPrediosTools, barriosCallesTools, geometriaTools)
                     .call()
                     .content();
+
+            // Recuperamos la geometría (ThreadLocal primero)
+            String capturedGeometry = GeometriaTools.lastGeometry.get();
+
+            if (capturedGeometry == null) {
+                log.info("[ChatService] ThreadLocal vacío, probando fallback global...");
+                capturedGeometry = GeometriaTools.lastGlobalGeo;
+            }
+
+            // Fallback extra: si Claude no llamó obtenerDetallePredio pero el usuario dio una clave, la llamamos nosotros
+            if (capturedGeometry == null) {
+                String claveFallback = detectarClave(userMessage);
+                if (claveFallback != null) {
+                    log.info("[ChatService] Claude no obtuvo geometría — fallback auto para clave: {}", claveFallback);
+                    geometriaTools.obtenerDetallePredio(claveFallback);
+                    capturedGeometry = GeometriaTools.lastGlobalGeo;
+                }
+            }
+
+            GeometriaTools.lastGeometry.remove();
 
             log.info("[ChatService] Respuesta OK: '{}'",
                     response != null ? response.substring(0, Math.min(120, response.length())) : "null");
@@ -160,6 +212,7 @@ public class ChatService {
                         .success(true)
                         .message("Descarga disponible")
                         .data(textoLimpio)
+                        .geometry(capturedGeometry) // Agregamos la geometría
                         .tieneDescarga(true)
                         .downloadUrl(descarga.url())
                         .totalRegistros(descarga.total())
@@ -171,6 +224,7 @@ public class ChatService {
                     .success(true)
                     .message("OK")
                     .data(response)
+                    .geometry(capturedGeometry) // Agregamos la geometría
                     .tieneDescarga(false)
                     .build();
 
@@ -182,6 +236,192 @@ public class ChatService {
                     .data("Lo siento, ocurrió un error. Por favor intenta de nuevo.")
                     .build();
         }
+    }
+
+    /**
+     * Extrae la primera clave catastral encontrada en el mensaje.
+     * Soporta formato con guiones (0501-001-000-001) o solo dígitos (15015041001001000).
+     */
+    private String detectarClave(String mensaje) {
+        if (mensaje == null) return null;
+        Matcher m = PATTERN_CLAVE.matcher(mensaje);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /**
+     * Modo sin Claude: detecta intención del usuario con reglas y llama las herramientas directamente.
+     * Activo cuando globalgad.ai.claude-enabled=false.
+     */
+    private ChatResponseDTO procesarSinClaude(String userMessage) {
+        log.info("[ChatService][NoLLM] Procesando: '{}'", userMessage);
+        String lower = userMessage.toLowerCase();
+
+        // 1. Detectar clave catastral → info completa + mapa
+        String clave = detectarClave(userMessage);
+        if (clave != null) {
+            log.info("[ChatService][NoLLM] Clave catastral detectada: '{}'", clave);
+            try {
+                GeometriaTools.lastGeometry.remove();
+                GeometriaTools.lastGlobalGeo = null;
+
+                String info = predioInfoTools.obtenerInfoPredioPorClave(clave);
+                geometriaTools.obtenerDetallePredio(clave);
+                String geo = GeometriaTools.lastGlobalGeo;
+
+                String texto = geo != null
+                        ? "📍 Predio ubicado en el mapa.\n\n" + info
+                        : info;
+
+                return ChatResponseDTO.builder()
+                        .success(true).message("OK")
+                        .data(texto).geometry(geo).tieneDescarga(false)
+                        .build();
+            } catch (Exception e) {
+                log.error("[ChatService][NoLLM] Error obteniendo predio {}: {}", clave, e.getMessage());
+                return ChatResponseDTO.builder()
+                        .success(false).message("Error")
+                        .data("Error al consultar el predio " + clave + ". Verifica que el servicio catastral esté activo.")
+                        .tieneDescarga(false).build();
+            }
+        }
+
+        // 2. Detectar consulta de predios del municipio / GAD
+        if (lower.matches(".*(predios? del municipio|predios? del gad|predios? municipales?|bienes del municipio|bienes municipales?|propiedades del municipio|pertenecen al municipio|municipio tiene predios?|predios? que tiene el municipio).*")
+                || lower.equals("municipio") || lower.equals("predios municipio") || lower.equals("gad")) {
+            log.info("[ChatService][NoLLM] Consulta predios del Municipio");
+            try {
+                PredioInfoTools.MunicipioResult mr = predioInfoTools.buscarClavesPrediosMunicipio();
+
+                if (mr.nombrePropietario() == null) {
+                    return ChatResponseDTO.builder().success(true).message("OK")
+                            .data("No se encontró al Municipio de Tena como propietario en el sistema catastral.")
+                            .tieneDescarga(false).build();
+                }
+
+                // Cargar geometrías (máx 60 predios para no sobrecargar)
+                List<String> geoJsons      = new ArrayList<>();
+                List<String> clavesConGeo  = new ArrayList<>();
+                int limite = Math.min(mr.claves().size(), 60);
+                for (int i = 0; i < limite; i++) {
+                    String claveItem = mr.claves().get(i);
+                    GeometriaTools.lastGlobalGeo = null;
+                    try {
+                        geometriaTools.obtenerDetallePredio(claveItem);
+                        if (GeometriaTools.lastGlobalGeo != null) {
+                            geoJsons.add(GeometriaTools.lastGlobalGeo);
+                            clavesConGeo.add(claveItem);
+                        }
+                    } catch (Exception ex) {
+                        log.warn("[ChatService] Sin geometría para {}", claveItem);
+                    }
+                }
+                GeometriaTools.lastGlobalGeo = null;
+
+                // Construir FeatureCollection con todos los predios (clave en properties para el mapa)
+                String featureCollection = null;
+                if (!geoJsons.isEmpty()) {
+                    StringBuilder fc = new StringBuilder("{\"type\":\"FeatureCollection\",\"features\":[");
+                    for (int i = 0; i < geoJsons.size(); i++) {
+                        if (i > 0) fc.append(",");
+                        String g    = geoJsons.get(i);
+                        String kcl  = clavesConGeo.get(i).replace("\"", "\\\"");
+                        if (g.contains("\"type\":\"Feature\"")) {
+                            // Inyectar clave en properties existentes
+                            fc.append(g.replace("\"properties\":{}", "\"properties\":{\"clave\":\"" + kcl + "\"}"));
+                        } else {
+                            fc.append("{\"type\":\"Feature\",\"properties\":{\"clave\":\"").append(kcl)
+                              .append("\"},\"geometry\":").append(g).append("}");
+                        }
+                    }
+                    fc.append("]}");
+                    featureCollection = fc.toString();
+                }
+
+                StringBuilder texto = new StringBuilder();
+                texto.append("🏛️ **").append(mr.nombrePropietario()).append("**\n");
+                texto.append("📋 RUC: **").append(mr.ruc()).append("**\n");
+                texto.append("🏠 Total predios: **").append(mr.claves().size()).append("**");
+                if (mr.claves().size() > 60) texto.append(" (mostrando 60 en mapa)");
+                texto.append("\n\n");
+                if (featureCollection != null) {
+                    texto.append("📍 Predios pintados en el mapa.\n\n");
+                }
+                texto.append("**Claves catastrales:**\n");
+                for (String claveItem : mr.claves()) {
+                    texto.append("• ").append(claveItem).append("\n");
+                }
+                texto.append("\nEscribe cualquier clave para ver su ficha detallada.");
+
+                return ChatResponseDTO.builder()
+                        .success(true).message("OK")
+                        .data(texto.toString())
+                        .geometry(featureCollection)
+                        .tieneDescarga(true)
+                        .downloadUrl("/ai/exportar/municipio?ruc=" + mr.ruc())
+                        .totalRegistros(mr.claves().size())
+                        .tipoDescarga("excel")
+                        .build();
+
+            } catch (Exception e) {
+                log.error("[ChatService][NoLLM] Error predios municipio: {}", e.getMessage());
+            }
+        }
+
+        // 3. Detectar cédula/RUC (10 o 13 dígitos) + keyword de predios → listar predios del propietario
+        Matcher mId = Pattern.compile("\\b(\\d{10}|\\d{13})\\b").matcher(userMessage);
+        if (mId.find() && lower.matches(".*(predios|propiedades|predio|propietario|dueño).*")) {
+            String identificacion = mId.group(1);
+            log.info("[ChatService][NoLLM] Identificación para predios: '{}'", identificacion);
+            String resultado = predioInfoTools.buscarPrediosPorIdentificacion(identificacion);
+            return ChatResponseDTO.builder()
+                    .success(true).message("OK")
+                    .data(resultado).tieneDescarga(false).build();
+        }
+
+        // 3. Detectar búsqueda de propietario por nombre/cédula/RUC
+        if (lower.matches(".*(propietario|propietaria|dueño|dueña|busca|buscar|buscarme).*")) {
+            String termino = userMessage
+                    .replaceAll("(?i)\\b(busca|buscar|buscarme|muéstrame|muestrame|quiero|ver|dame|el|la|del|de|los|las|propietario|propietaria|dueño|dueña|con|nombre|apellido|cédula|cedula|ruc|número|numero|por|a|me|un|una|al)\\b", " ")
+                    .replaceAll("\\s{2,}", " ").trim();
+            if (termino.length() > 2) {
+                log.info("[ChatService][NoLLM] Búsqueda propietario: '{}'", termino);
+                String resultado = predioInfoTools.buscarPropietarios(termino);
+                return ChatResponseDTO.builder()
+                        .success(true).message("OK")
+                        .data(resultado).tieneDescarga(false).build();
+            }
+        }
+
+        // 4. Fallback
+        return ChatResponseDTO.builder()
+                .success(true).message("OK")
+                .data("""
+                        ¿Qué deseas consultar?
+
+                        🔍 **Predio por clave catastral:** escribe la clave (ej: 15015041001001000)
+                        👤 **Predios de un propietario:** "predios de 1234567890"
+                        🔎 **Buscar propietario:** "busca propietario Juan Pérez"
+                        """)
+                .tieneDescarga(false).build();
+    }
+
+    /**
+     * Genera un CSV con todos los predios del municipio identificado por RUC.
+     * Incluye BOM UTF-8 para que Excel lo abra correctamente.
+     */
+    public byte[] exportarPrediosMunicipioCsv(String ruc) {
+        List<String> claves = predioInfoTools.getClavesParaExport(ruc);
+        StringBuilder csv = new StringBuilder("\uFEFF");
+        csv.append("Clave Catastral,Nombre,Dirección,Propietario,Cédula/RUC,Área Terreno (m²),Área Construcción (m²),Dominio\n");
+        for (String clave : claves) {
+            String[] campos = predioInfoTools.obtenerCamposParaExport(clave);
+            for (int i = 0; i < campos.length; i++) {
+                if (i > 0) csv.append(",");
+                csv.append("\"").append(campos[i].replace("\"", "\"\"")).append("\"");
+            }
+            csv.append("\n");
+        }
+        return csv.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
 
     private boolean esSaludo(String mensaje) {
