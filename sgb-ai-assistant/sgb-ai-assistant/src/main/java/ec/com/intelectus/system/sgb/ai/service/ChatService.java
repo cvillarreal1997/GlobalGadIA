@@ -17,6 +17,7 @@ import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -33,6 +34,7 @@ public class ChatService {
     private final BarriosCallesTools barriosCallesTools;
     private final GeometriaTools geometriaTools;
     private final PredioInfoTools predioInfoTools;
+    private final CatastroQueryService catastroQueryService;
 
     /** Poner en false para probar el mapa sin gastar tokens de Claude */
     @Value("${globalgad.ai.claude-enabled:true}")
@@ -299,43 +301,7 @@ public class ChatService {
                 }
 
                 // Cargar geometrías (máx 60 predios para no sobrecargar)
-                List<String> geoJsons      = new ArrayList<>();
-                List<String> clavesConGeo  = new ArrayList<>();
-                int limite = Math.min(mr.claves().size(), 60);
-                for (int i = 0; i < limite; i++) {
-                    String claveItem = mr.claves().get(i);
-                    GeometriaTools.lastGlobalGeo = null;
-                    try {
-                        geometriaTools.obtenerDetallePredio(claveItem);
-                        if (GeometriaTools.lastGlobalGeo != null) {
-                            geoJsons.add(GeometriaTools.lastGlobalGeo);
-                            clavesConGeo.add(claveItem);
-                        }
-                    } catch (Exception ex) {
-                        log.warn("[ChatService] Sin geometría para {}", claveItem);
-                    }
-                }
-                GeometriaTools.lastGlobalGeo = null;
-
-                // Construir FeatureCollection con todos los predios (clave en properties para el mapa)
-                String featureCollection = null;
-                if (!geoJsons.isEmpty()) {
-                    StringBuilder fc = new StringBuilder("{\"type\":\"FeatureCollection\",\"features\":[");
-                    for (int i = 0; i < geoJsons.size(); i++) {
-                        if (i > 0) fc.append(",");
-                        String g    = geoJsons.get(i);
-                        String kcl  = clavesConGeo.get(i).replace("\"", "\\\"");
-                        if (g.contains("\"type\":\"Feature\"")) {
-                            // Inyectar clave en properties existentes
-                            fc.append(g.replace("\"properties\":{}", "\"properties\":{\"clave\":\"" + kcl + "\"}"));
-                        } else {
-                            fc.append("{\"type\":\"Feature\",\"properties\":{\"clave\":\"").append(kcl)
-                              .append("\"},\"geometry\":").append(g).append("}");
-                        }
-                    }
-                    fc.append("]}");
-                    featureCollection = fc.toString();
-                }
+                String featureCollection = cargarGeometriasComoFeatureCollection(mr.claves(), 60);
 
                 StringBuilder texto = new StringBuilder();
                 texto.append("🏛️ **").append(mr.nombrePropietario()).append("**\n");
@@ -364,6 +330,88 @@ public class ChatService {
 
             } catch (Exception e) {
                 log.error("[ChatService][NoLLM] Error predios municipio: {}", e.getMessage());
+            }
+        }
+
+        // 2.5 Consultas avanzadas directas a la BD catastral
+        // — Por calle
+        if (lower.matches(".*(predios?|inmuebles?|lotes?).*(calle|avenida|pasaje|vía|via).*")
+                || lower.matches(".*(calle|avenida|pasaje|vía|via)\\s+\\S.*")) {
+            String calle = extraerDespuesDePalabra(lower, new String[]{"calle", "avenida", "pasaje", "vía", "via"});
+            if (calle != null && calle.length() > 2) {
+                log.info("[ChatService][DB] Calle: '{}'", calle);
+                try {
+                    List<CatastroQueryService.PredioResumen> resultados = catastroQueryService.buscarPorCalle(calle);
+                    return construirRespuestaConsulta(resultados,
+                            "🛣️ Predios en la calle **" + calle.toUpperCase() + "**",
+                            "calle " + calle);
+                } catch (Exception e) {
+                    log.error("[ChatService][DB] Error calle: {}", e.getMessage());
+                }
+            }
+        }
+
+        // — Por rango de avalúo / valoración
+        if (lower.matches(".*(valora|avalú|avalua|precio|dólar|dollar|usd|avaluo).*")
+                && lower.matches(".*\\d+.*")) {
+            BigDecimal[] rango = extraerRango(lower);
+            if (rango != null) {
+                log.info("[ChatService][DB] Avalúo entre {} y {}", rango[0], rango[1]);
+                try {
+                    List<CatastroQueryService.PredioResumen> resultados = catastroQueryService.buscarPorRangoAvaluo(rango[0], rango[1]);
+                    return construirRespuestaConsulta(resultados,
+                            "💰 Predios con avalúo entre **$" + rango[0].toPlainString() + "** y **$" + rango[1].toPlainString() + "**",
+                            "avaluo_" + rango[0] + "_" + rango[1]);
+                } catch (Exception e) {
+                    log.error("[ChatService][DB] Error avalúo: {}", e.getMessage());
+                }
+            }
+        }
+
+        // — Por rango de área de terreno
+        if (lower.matches(".*(área|area|superficie).*(terreno|lote|predio).*\\d.*")
+                || lower.matches(".*(terreno|lote|predio).*(área|area|superficie).*\\d.*")
+                || lower.matches(".*(predios?|lotes?).*(m2|m²|metros?).*\\d.*")) {
+            BigDecimal[] rango = extraerRango(lower);
+            if (rango != null) {
+                log.info("[ChatService][DB] Área terreno entre {} y {} m²", rango[0], rango[1]);
+                try {
+                    List<CatastroQueryService.PredioResumen> resultados = catastroQueryService.buscarPorAreaTerreno(rango[0], rango[1]);
+                    return construirRespuestaConsulta(resultados,
+                            "📐 Predios con área de terreno entre **" + rango[0].toPlainString() + " m²** y **" + rango[1].toPlainString() + " m²**",
+                            "area_" + rango[0] + "_" + rango[1]);
+                } catch (Exception e) {
+                    log.error("[ChatService][DB] Error área: {}", e.getMessage());
+                }
+            }
+        }
+
+        // — Sin construcción
+        if (lower.matches(".*(sin construcci|sin edificaci|no (tienen?|tiene) construcci|predios? vac|lotes? vac).*")) {
+            log.info("[ChatService][DB] Predios sin construcción");
+            try {
+                List<CatastroQueryService.PredioResumen> resultados = catastroQueryService.buscarSinConstruccion();
+                return construirRespuestaConsulta(resultados,
+                        "🏗️ Predios **sin construcción** registrada", "sin_construccion");
+            } catch (Exception e) {
+                log.error("[ChatService][DB] Error sin construcción: {}", e.getMessage());
+            }
+        }
+
+        // — Por barrio/sector
+        if (lower.matches(".*(predios?|inmuebles?).*(barrio|sector|zona)\\s+\\S.*")
+                || lower.matches(".*(barrio|sector|zona)\\s+\\S.*(predios?|inmuebles?).*")) {
+            String barrio = extraerDespuesDePalabra(lower, new String[]{"barrio", "sector", "zona"});
+            if (barrio != null && barrio.length() > 2) {
+                log.info("[ChatService][DB] Barrio: '{}'", barrio);
+                try {
+                    List<CatastroQueryService.PredioResumen> resultados = catastroQueryService.buscarPorBarrio(barrio);
+                    return construirRespuestaConsulta(resultados,
+                            "🏘️ Predios en el barrio/sector **" + barrio.toUpperCase() + "**",
+                            "barrio_" + barrio);
+                } catch (Exception e) {
+                    log.error("[ChatService][DB] Error barrio: {}", e.getMessage());
+                }
             }
         }
 
@@ -422,6 +470,150 @@ public class ChatService {
             csv.append("\n");
         }
         return csv.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    // ══════════════════════════════════════════════════════
+    //  Helpers para consultas avanzadas a la BD
+    // ══════════════════════════════════════════════════════
+
+    /**
+     * Extrae el texto que sigue a la primera de las palabras clave encontradas,
+     * limpiando stopwords de cierre (predios, todos, que, con, ...).
+     */
+    private String extraerDespuesDePalabra(String lower, String[] palabrasClave) {
+        for (String palabra : palabrasClave) {
+            int idx = lower.indexOf(palabra);
+            if (idx >= 0) {
+                String resto = lower.substring(idx + palabra.length()).trim();
+                // Quitar stopwords al final
+                resto = resto.replaceAll("(?i)\\s*(predios?|todos|lista|que|con|y|de|del|los|las|\\.).*", "").trim();
+                if (!resto.isBlank()) return resto;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Extrae dos números del mensaje para formar un rango [min, max].
+     * Soporta: "entre X y Y", "de X a Y", "X y Y", "mayor a X" (→ [X, 9999999]),
+     * "menor a X" (→ [0, X]).
+     */
+    private BigDecimal[] extraerRango(String lower) {
+        // Caso: entre X y Y  /  de X a Y  /  X y Y
+        Matcher m = Pattern.compile("(\\d[\\d.,]*)\\s+(?:y|a)\\s+(\\d[\\d.,]*)").matcher(lower);
+        if (m.find()) {
+            try {
+                BigDecimal min = new BigDecimal(m.group(1).replace(",", ""));
+                BigDecimal max = new BigDecimal(m.group(2).replace(",", ""));
+                if (min.compareTo(max) > 0) { BigDecimal tmp = min; min = max; max = tmp; }
+                return new BigDecimal[]{min, max};
+            } catch (NumberFormatException ignored) {}
+        }
+        // Caso: mayor a X / más de X
+        Matcher mMayor = Pattern.compile("(?:mayor|más|mas)\\s+(?:a|de)?\\s*(\\d[\\d.,]*)").matcher(lower);
+        if (mMayor.find()) {
+            try {
+                return new BigDecimal[]{new BigDecimal(mMayor.group(1).replace(",", "")), new BigDecimal("99999999")};
+            } catch (NumberFormatException ignored) {}
+        }
+        // Caso: menor a X / menos de X
+        Matcher mMenor = Pattern.compile("(?:menor|menos)\\s+(?:a|de)?\\s*(\\d[\\d.,]*)").matcher(lower);
+        if (mMenor.find()) {
+            try {
+                return new BigDecimal[]{BigDecimal.ZERO, new BigDecimal(mMenor.group(1).replace(",", ""))};
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
+    }
+
+    /**
+     * Toma la lista de PredioResumen de la BD, carga geometrías y construye la respuesta completa.
+     */
+    private ChatResponseDTO construirRespuestaConsulta(
+            List<CatastroQueryService.PredioResumen> resultados,
+            String titulo,
+            String contexto) {
+
+        if (resultados.isEmpty()) {
+            return ChatResponseDTO.builder().success(true).message("OK")
+                    .data(titulo + "\n\n⚠️ No se encontraron predios con esos criterios.")
+                    .tieneDescarga(false).build();
+        }
+
+        // Cargar geometrías (máx 60)
+        String featureCollection = cargarGeometriasComoFeatureCollection(
+                resultados.stream().map(CatastroQueryService.PredioResumen::clave).toList(), 60);
+
+        // Construir texto de respuesta
+        StringBuilder texto = new StringBuilder();
+        texto.append(titulo).append(" — **").append(resultados.size()).append(" predios**");
+        if (resultados.size() > 60) texto.append(" (mostrando 60 en mapa)");
+        texto.append("\n\n");
+        if (featureCollection != null) texto.append("📍 Predios pintados en el mapa.\n\n");
+
+        int mostrar = Math.min(resultados.size(), 20);
+        texto.append("**Primeros ").append(mostrar).append(" resultados:**\n");
+        for (int i = 0; i < mostrar; i++) {
+            CatastroQueryService.PredioResumen r = resultados.get(i);
+            texto.append("• **").append(r.clave()).append("**");
+            if (r.direccion() != null && !r.direccion().isBlank())
+                texto.append(" — ").append(r.direccion());
+            if (r.propietario() != null && !r.propietario().isBlank())
+                texto.append(" | 👤 ").append(r.propietario());
+            if (r.avaluoTotal() != null && r.avaluoTotal().compareTo(BigDecimal.ZERO) > 0)
+                texto.append(" | 💰 $").append(String.format("%,.2f", r.avaluoTotal()));
+            texto.append("\n");
+        }
+        if (resultados.size() > mostrar)
+            texto.append("… y ").append(resultados.size() - mostrar).append(" predios más.\n");
+        texto.append("\nEscribe cualquier clave para ver su ficha detallada.");
+
+        return ChatResponseDTO.builder()
+                .success(true).message("OK")
+                .data(texto.toString())
+                .geometry(featureCollection)
+                .tieneDescarga(false)
+                .build();
+    }
+
+    /**
+     * Carga geometrías para una lista de claves y construye un GeoJSON FeatureCollection.
+     * Retorna null si no se encontraron geometrías.
+     */
+    private String cargarGeometriasComoFeatureCollection(List<String> claves, int maxPredios) {
+        List<String> geoJsons     = new ArrayList<>();
+        List<String> clavesConGeo = new ArrayList<>();
+        int limite = Math.min(claves.size(), maxPredios);
+        for (int i = 0; i < limite; i++) {
+            String claveItem = claves.get(i);
+            GeometriaTools.lastGlobalGeo = null;
+            try {
+                geometriaTools.obtenerDetallePredio(claveItem);
+                if (GeometriaTools.lastGlobalGeo != null) {
+                    geoJsons.add(GeometriaTools.lastGlobalGeo);
+                    clavesConGeo.add(claveItem);
+                }
+            } catch (Exception ex) {
+                log.warn("[ChatService] Sin geometría para {}", claveItem);
+            }
+        }
+        GeometriaTools.lastGlobalGeo = null;
+        if (geoJsons.isEmpty()) return null;
+
+        StringBuilder fc = new StringBuilder("{\"type\":\"FeatureCollection\",\"features\":[");
+        for (int i = 0; i < geoJsons.size(); i++) {
+            if (i > 0) fc.append(",");
+            String g   = geoJsons.get(i);
+            String kcl = clavesConGeo.get(i).replace("\"", "\\\"");
+            if (g.contains("\"type\":\"Feature\"")) {
+                fc.append(g.replace("\"properties\":{}", "\"properties\":{\"clave\":\"" + kcl + "\"}"));
+            } else {
+                fc.append("{\"type\":\"Feature\",\"properties\":{\"clave\":\"").append(kcl)
+                  .append("\"},\"geometry\":").append(g).append("}");
+            }
+        }
+        fc.append("]}");
+        return fc.toString();
     }
 
     private boolean esSaludo(String mensaje) {
