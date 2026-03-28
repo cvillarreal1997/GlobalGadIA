@@ -415,6 +415,140 @@ public class ChatService {
             }
         }
 
+        // — Resumen general del catastro
+        if (lower.matches(".*(resumen|estadística|estadistica|cuantos predios|cuántos predios|total predios|total de predios|datos generales|panorama|overview).*")) {
+            try {
+                CatastroQueryService.ResumenCatastro r = catastroQueryService.obtenerResumen();
+                String texto = "📊 **Resumen del Catastro Municipal — Tena**\n\n" +
+                        "🏠 Total predios activos: **" + String.format("%,d", r.totalPredios()) + "**\n" +
+                        "  • Urbanos: **" + String.format("%,d", r.prediosUrbanos()) + "**  |  Rurales: **" + String.format("%,d", r.prediosRurales()) + "**\n\n" +
+                        "💧 Cuentas de agua activas: **" + String.format("%,d", r.cuentasAgua()) + "**\n" +
+                        "🏪 Establecimientos económicos activos: **" + String.format("%,d", r.establecimientosActivos()) + "**\n\n" +
+                        "💰 Predios con deuda pendiente: **" + String.format("%,d", r.prediosConDeuda()) + "**\n" +
+                        "  • Deuda total: **$" + String.format("%,.2f", r.deudaTotal()) + "**\n" +
+                        "💧 Predios con deuda de agua: **" + String.format("%,d", r.prediosDeudaAgua()) + "**\n" +
+                        "  • Deuda agua total: **$" + String.format("%,.2f", r.deudaAgua()) + "**\n\n" +
+                        "Puedes consultar: _predios con deuda_, _predios sin agua_, _predios con negocio_, _predios morosos_, etc.";
+                return ChatResponseDTO.builder().success(true).message("OK").data(texto).tieneDescarga(false).build();
+            } catch (Exception e) { log.error("[ChatService][DB] Error resumen: {}", e.getMessage()); }
+        }
+
+        // — Predios con deuda de agua
+        if (lower.matches(".*(deuda.*(agua|potable)|agua.*(deuda|deben|moroso)|predios?.*(deben agua|deuda agua|agua pendiente)).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConDeudaAgua();
+                return construirRespuestaConsultaInfo(r, "💧 Predios con **deuda de agua potable**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error deuda agua: {}", e.getMessage()); }
+        }
+
+        // — Predios con deuda predial
+        if (lower.matches(".*(deuda.*(predial|impuesto)|impuesto.*(deuda|deben|pendiente)|predios?.*(deben impuesto|deuda predial)).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConDeudaPredial();
+                return construirRespuestaConsultaInfo(r, "🏠 Predios con **deuda de impuesto predial**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error deuda predial: {}", e.getMessage()); }
+        }
+
+        // — Predios con deuda vencida / morosos
+        if (lower.matches(".*(deuda vencida|en mora|morosos?|vencidos?|predios?.*(vencidos?|mora)|coactiva).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConDeudaVencida();
+                return construirRespuestaConsultaInfo(r, "⚠️ Predios con **deuda vencida** (en mora)");
+            } catch (Exception e) { log.error("[ChatService][DB] Error deuda vencida: {}", e.getMessage()); }
+        }
+
+        // — Predios con deuda mayor a X
+        if (lower.matches(".*(deuda.*(mayor|superior|más de|mas de)|mayor.*(deuda|deben)).*\\d.*")) {
+            BigDecimal[] rango = extraerRango(lower);
+            BigDecimal monto = rango != null ? rango[0] : null;
+            if (monto == null) {
+                Matcher mn = Pattern.compile("(\\d[\\d.,]*)").matcher(lower);
+                if (mn.find()) try { monto = new BigDecimal(mn.group(1).replace(",","")); } catch (Exception ignored) {}
+            }
+            if (monto != null) {
+                try {
+                    var r = catastroQueryService.buscarPrediosConDeudaMayorA(monto);
+                    return construirRespuestaConsultaInfo(r, "💰 Predios con deuda **mayor a $" + String.format("%,.2f", monto) + "**");
+                } catch (Exception e) { log.error("[ChatService][DB] Error deuda mayor: {}", e.getMessage()); }
+            }
+        }
+
+        // — Predios con cualquier deuda pendiente
+        if (lower.matches(".*(predios?.*(con deuda|tienen deuda|deben|morosos?|pendiente de pago|deudores?)|deudas? predios?|deuda pendiente).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConDeuda();
+                return construirRespuestaConsultaInfo(r, "💰 Predios con **deuda pendiente**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error deuda: {}", e.getMessage()); }
+        }
+
+        // — Predios con agua potable activa
+        if (lower.matches(".*(predios?.*(con agua|tienen agua|agua activa|servicio agua)|agua potable.*(predios?|tienen)).*")
+                && !lower.contains("sin agua") && !lower.contains("suspendid")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConAgua();
+                return construirRespuestaConsultaInfo(r, "💧 Predios **con servicio de agua potable activo**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error con agua: {}", e.getMessage()); }
+        }
+
+        // — Predios sin agua potable
+        if (lower.matches(".*(predios?.*(sin agua|no tienen agua|carecen agua|falta agua)|sin servicio de agua).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosSinAgua();
+                return construirRespuestaConsulta(r, "🚱 Predios **sin servicio de agua potable**", "sin_agua");
+            } catch (Exception e) { log.error("[ChatService][DB] Error sin agua: {}", e.getMessage()); }
+        }
+
+        // — Predios con agua suspendida
+        if (lower.matches(".*(agua.*(suspendid|cortad)|suspendid.*(agua|servicio)|predios?.*(suspendid|cortad)).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConAguaSuspendida();
+                return construirRespuestaConsultaInfo(r, "🔴 Predios con **agua suspendida**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error agua suspendida: {}", e.getMessage()); }
+        }
+
+        // — Predios con negocio por nombre
+        if (lower.matches(".*(negocio|establecimiento|comercio|empresa|local).*(llamado|nombre|que se llama|\\bcomo\\b).*")) {
+            String nombre = extraerDespuesDePalabra(lower, new String[]{"llamado","nombre","llama","como"});
+            if (nombre != null && nombre.length() > 2) {
+                try {
+                    var r = catastroQueryService.buscarPrediosPorNombreNegocio(nombre);
+                    return construirRespuestaConsultaInfo(r, "🏪 Predios con negocio **\"" + nombre.toUpperCase() + "\"**");
+                } catch (Exception e) { log.error("[ChatService][DB] Error negocio nombre: {}", e.getMessage()); }
+            }
+        }
+
+        // — Predios con actividades económicas / negocios
+        if (lower.matches(".*(predios?.*(con negocio|con actividad|comerciales?|con patente|tienen negocio|tienen local)|negocios? predios?|locales? comerciales?).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConNegocio();
+                return construirRespuestaConsultaInfo(r, "🏪 Predios con **actividades económicas activas**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error negocios: {}", e.getMessage()); }
+        }
+
+        // — Predios con contribución especial de mejoras
+        if (lower.matches(".*(mejoras?|contribucion mejoras?|obra municipal|predios?.*(obra|mejora)).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConMejoras();
+                return construirRespuestaConsultaInfo(r, "🏗️ Predios con **contribución especial de mejoras**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error mejoras: {}", e.getMessage()); }
+        }
+
+        // — Predios con IRM
+        if (lower.matches(".*(irm|informe de regulacion|informe regulacion|predios?.*(regulacion|irm)).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConIRM();
+                return construirRespuestaConsultaInfo(r, "📋 Predios con **IRM generado**");
+            } catch (Exception e) { log.error("[ChatService][DB] Error IRM: {}", e.getMessage()); }
+        }
+
+        // — Predios con transferencia de dominio / alcabalas
+        if (lower.matches(".*(transferencia|alcabala|plusvalia|cambio de dominio|vendidos?|compra.?venta).*")) {
+            try {
+                var r = catastroQueryService.buscarPrediosConTransferencia();
+                return construirRespuestaConsultaInfo(r, "🔄 Predios con **transferencia de dominio** registrada");
+            } catch (Exception e) { log.error("[ChatService][DB] Error transferencias: {}", e.getMessage()); }
+        }
+
         // 3. Detectar cédula/RUC (10 o 13 dígitos) + keyword de predios → listar predios del propietario
         Matcher mId = Pattern.compile("\\b(\\d{10}|\\d{13})\\b").matcher(userMessage);
         if (mId.find() && lower.matches(".*(predios|propiedades|predio|propietario|dueño).*")) {
@@ -444,11 +578,21 @@ public class ChatService {
         return ChatResponseDTO.builder()
                 .success(true).message("OK")
                 .data("""
-                        ¿Qué deseas consultar?
+                        ¿Qué deseas consultar? Algunos ejemplos:
 
-                        🔍 **Predio por clave catastral:** escribe la clave (ej: 15015041001001000)
-                        👤 **Predios de un propietario:** "predios de 1234567890"
-                        🔎 **Buscar propietario:** "busca propietario Juan Pérez"
+                        🔍 **Por predio:** escribe la clave catastral (ej: 15015041001001000)
+                        🛣️ **Por calle:** "predios de la calle 15 de noviembre"
+                        🏘️ **Por barrio:** "predios del barrio el calvario"
+                        💰 **Por avalúo:** "predios valorados entre 5000 y 20000"
+                        📐 **Por área:** "predios con área entre 100 y 500 m2"
+
+                        📊 **Resumen catastral:** "dame el resumen del catastro"
+                        💸 **Deudas:** "predios con deuda" / "predios morosos" / "deuda de agua"
+                        💧 **Agua:** "predios sin agua" / "predios con agua suspendida"
+                        🏪 **Negocios:** "predios con actividad económica"
+                        🔄 **Transferencias:** "predios con alcabala"
+                        🏗️ **Mejoras:** "predios con contribución de mejoras"
+                        🏛️ **Municipio:** "predios del municipio"
                         """)
                 .tieneDescarga(false).build();
     }
@@ -524,6 +668,46 @@ public class ChatService {
             } catch (NumberFormatException ignored) {}
         }
         return null;
+    }
+
+    /** Variante para PredioConInfo (tiene campo extra: deuda, negocio, etc.). */
+    private ChatResponseDTO construirRespuestaConsultaInfo(
+            List<CatastroQueryService.PredioConInfo> resultados, String titulo) {
+
+        if (resultados.isEmpty()) {
+            return ChatResponseDTO.builder().success(true).message("OK")
+                    .data(titulo + "\n\n⚠️ No se encontraron predios con esos criterios.")
+                    .tieneDescarga(false).build();
+        }
+
+        String featureCollection = cargarGeometriasComoFeatureCollection(
+                resultados.stream().map(CatastroQueryService.PredioConInfo::clave).toList(), 60);
+
+        StringBuilder texto = new StringBuilder();
+        texto.append(titulo).append(" — **").append(resultados.size()).append(" predios**");
+        if (resultados.size() > 60) texto.append(" (mostrando 60 en mapa)");
+        texto.append("\n\n");
+        if (featureCollection != null) texto.append("📍 Predios pintados en el mapa.\n\n");
+
+        int mostrar = Math.min(resultados.size(), 20);
+        texto.append("**Primeros ").append(mostrar).append(" resultados:**\n");
+        for (int i = 0; i < mostrar; i++) {
+            CatastroQueryService.PredioConInfo r = resultados.get(i);
+            texto.append("• **").append(r.clave()).append("**");
+            if (r.direccion() != null && !r.direccion().isBlank()) texto.append(" — ").append(r.direccion());
+            if (r.propietario() != null && !r.propietario().isBlank()) texto.append(" | 👤 ").append(r.propietario());
+            if (r.extra() != null && !r.extra().isBlank()) texto.append(" | ").append(r.extra());
+            texto.append("\n");
+        }
+        if (resultados.size() > mostrar)
+            texto.append("… y ").append(resultados.size() - mostrar).append(" predios más.\n");
+        texto.append("\nEscribe cualquier clave para ver su ficha detallada.");
+
+        return ChatResponseDTO.builder()
+                .success(true).message("OK")
+                .data(texto.toString())
+                .geometry(featureCollection)
+                .tieneDescarga(false).build();
     }
 
     /**
